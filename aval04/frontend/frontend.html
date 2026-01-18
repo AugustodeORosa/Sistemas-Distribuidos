@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="pt-br">
+<head>
+    <meta charset="UTF-8">
+    <title>Leilão Híbrido (REST + SSE)</title>
+    <style>
+        body { font-family: sans-serif; display: grid; grid-template-columns: 1fr 1fr; gap: 20px; padding: 20px; }
+        div { border: 1px solid #ccc; padding: 10px; border-radius: 5px; }
+        h2 { margin-top: 0; }
+        input { display: block; margin-bottom: 10px; width: 95%; }
+        button { margin-right: 5px; }
+        #notificacoes { background: #f4f4f4; height: 400px; overflow-y: scroll; }
+        #leiloes-ativos { background: #eef; height: 400px; overflow-y: scroll; }
+        pre { white-space: pre-wrap; word-wrap: break-word; font-size: 0.9em; }
+    </style>
+</head>
+<body>
+    <div>
+        <h2>Cliente</h2>
+        <p>Seu ID de Cliente: <b id="client-id-display"></b></p>
+        
+        <h2>Criar Leilão</h2>
+        <input type="text" id="nome_produto" placeholder="Nome do Produto" value="Notebook XYZ">
+        <input type="text" id="descricao" placeholder="Descrição" value="Notebook gamer">
+        <input type="number" id="valor_inicial" placeholder="Valor Inicial" value="100">
+        <input type="number" id="duracao_minutos" placeholder="Duração (minutos)" value="1">
+        <button onclick="criarLeilao()">Criar Leilão</button>
+        <button onclick="consultarLeiloes()">Atualizar Lista de Leilões</button>
+        
+        <hr>
+        
+        <h2>Dar Lance / Registrar Interesse</h2>
+        <input type="text" id="id_leilao_lance" placeholder="ID do Leilão">
+        <input type="number" id="valor_lance" placeholder="Valor do Lance">
+        <button onclick="darLance()">Dar Lance</button>
+        <button onclick="registrarInteresse()">Registrar Interesse</button>
+        <button onclick="cancelarInteresse()">Cancelar Interesse</button>
+        
+    </div>
+
+    <div>
+        <h2>Leilões Ativos (Consulta REST)</h2>
+        <div id="leiloes-ativos"></div>
+    </div>
+
+    <div style="grid-column: 1 / 3;">
+        <h2>Notificações em Tempo Real (via SSE)</h2>
+        <div id="notificacoes"></div>
+    </div>
+
+    <script>
+        // --- Configuração ---
+        const API_GATEWAY_URL = "http://localhost:5000";
+        // 1. Gera um ID de cliente único para esta sessão
+        const CLIENT_ID = 'client-' + Math.random().toString(36).substring(2, 9);
+        document.getElementById('client-id-display').textContent = CLIENT_ID;
+
+        // --- Conexão SSE ---
+        function conectarSSE() {
+            const sse = new EventSource(`${API_GATEWAY_URL}/eventos/${CLIENT_ID}`);
+            
+            sse.onmessage = function(event) {
+                logNotificacao(event.data);
+            };
+
+            sse.onerror = function(err) {
+                console.error("Erro no SSE, reconectando...", err);
+                logNotificacao("Erro no SSE. Tentando reconectar...");
+                sse.close();
+                setTimeout(conectarSSE, 5000); // Tenta reconectar a cada 5s
+            };
+
+            logNotificacao(`Conectado ao Gateway com ID: ${CLIENT_ID}`);
+        }
+        
+        function logNotificacao(data) {
+            const div = document.getElementById('notificacoes');
+            const p = document.createElement('pre');
+            try {
+                // Tenta formatar o JSON
+                const obj = JSON.parse(data);
+                p.textContent = `[${obj.evento || 'INFO'}] ${JSON.stringify(obj, null, 2)}`;
+            } catch (e) {
+                p.textContent = data;
+            }
+            div.appendChild(p);
+            div.scrollTop = div.scrollHeight;
+        }
+
+        // --- Funções REST ---
+
+        async function consultarLeiloes() {
+            try {
+                const response = await fetch(`${API_GATEWAY_URL}/leiloes`);
+                const leiloes = await response.json();
+                
+                const div = document.getElementById('leiloes-ativos');
+                div.innerHTML = ''; // Limpa a lista
+                
+                for (const [id, leilao] of Object.entries(leiloes)) {
+                    const p = document.createElement('pre');
+                    p.textContent = `ID: ${id}\nProduto: ${leilao.nome_produto}\nÚltimo Lance: ${leilao.ultimo_lance || leilao.valor_inicial}\nFim: ${leilao.data_fim}`;
+                    div.appendChild(p);
+                }
+            } catch (e) {
+                console.error("Erro ao consultar leilões:", e);
+                logNotificacao(`Erro ao consultar leilões: ${e.message}`);
+            }
+        }
+        
+        async function criarLeilao() {
+            try {
+                const duracaoMin = parseInt(document.getElementById('duracao_minutos').value);
+                const agora = new Date();
+                const inicio = new Date(agora.getTime() + 5000); // Inicia em 5 segundos
+                const fim = new Date(inicio.getTime() + duracaoMin * 60000);
+
+                const leilao = {
+                    nome_produto: document.getElementById('nome_produto').value,
+                    descricao: document.getElementById('descricao').value,
+                    valor_inicial: parseFloat(document.getElementById('valor_inicial').value),
+                    data_inicio: inicio.toISOString(),
+                    data_fim: fim.toISOString()
+                };
+
+                const response = await fetch(`${API_GATEWAY_URL}/leiloes`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(leilao)
+                });
+
+                if (!response.ok) throw new Error(`Erro ${response.status}: ${await response.text()}`);
+                
+                const novoLeilao = await response.json();
+                logNotificacao(`Leilão criado com sucesso: ${JSON.stringify(novoLeilao, null, 2)}`);
+                consultarLeiloes();
+                
+            } catch (e) {
+                console.error("Erro ao criar leilão:", e);
+                logNotificacao(`Erro ao criar leilão: ${e.message}`);
+            }
+        }
+
+        async function darLance() {
+            try {
+                const lance = {
+                    id_leilao: document.getElementById('id_leilao_lance').value,
+                    id_usuario: CLIENT_ID, // Usa o ID do cliente como ID de usuário
+                    valor_lance: parseFloat(document.getElementById('valor_lance').value)
+                };
+
+                const response = await fetch(`${API_GATEWAY_URL}/lances`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(lance)
+                });
+                
+                const resultado = await response.json();
+                
+                if (!response.ok) {
+                    // O Gateway repassa o erro do MS Lance (ex: 400)
+                    throw new Error(`Lance inválido: ${resultado.detail || response.statusText}`);
+                }
+                
+                logNotificacao(`Lance enviado com sucesso: ${JSON.stringify(resultado, null, 2)}`);
+                
+            } catch (e) {
+                console.error("Erro ao dar lance:", e);
+                logNotificacao(`Erro ao dar lance: ${e.message}`);
+            }
+        }
+
+        async function registrarInteresse() {
+            const leilaoId = document.getElementById('id_leilao_lance').value;
+            if (!leilaoId) {
+                logNotificacao("Por favor, insira um ID de Leilão para registrar interesse.");
+                return;
+            }
+            
+            await fetch(`${API_GATEWAY_URL}/leiloes/${leilaoId}/registrar-interesse`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ client_id: CLIENT_ID })
+            });
+            
+            logNotificacao(`Interesse registrado para o leilão: ${leilaoId}`);
+        }
+        
+        async function cancelarInteresse() {
+            const leilaoId = document.getElementById('id_leilao_lance').value;
+            if (!leilaoId) {
+                logNotificacao("Por favor, insira um ID de Leilão para cancelar interesse.");
+                return;
+            }
+            
+            await fetch(`${API_GATEWAY_URL}/leiloes/${leilaoId}/cancelar-interesse`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ client_id: CLIENT_ID })
+            });
+            
+            logNotificacao(`Interesse cancelado para o leilão: ${leilaoId}`);
+        }
+
+        // --- Iniciar ---
+        conectarSSE();
+        consultarLeiloes();
+
+    </script>
+</body>
+</html>
